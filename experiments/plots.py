@@ -1,0 +1,104 @@
+"""Figures for the report (PNG, 200 dpi). Called by run_offline.py and run_e2e.py."""
+from __future__ import annotations
+
+from pathlib import Path
+
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt  # noqa: E402
+
+COLORS = {"baseline_fixed": "#9aa5b1", "baseline_tuned": "#4a6fa5", "proposed_category_aware": "#e0701f"}
+LABELS = {"baseline_fixed": "Baseline (fixed 0.80)", "baseline_tuned": "Baseline (tuned global)",
+          "proposed_category_aware": "Proposed (category-aware)"}
+
+
+def _style(ax, title, ylabel):
+    ax.set_title(title, fontsize=11, loc="left")
+    ax.set_ylabel(ylabel)
+    ax.spines[["top", "right"]].set_visible(False)
+    ax.grid(axis="y", alpha=0.3)
+
+
+def metric_bars(results: dict, out: Path) -> None:
+    metrics = ["precision", "recall", "f1", "f0_5"]
+    fig, ax = plt.subplots(figsize=(7.5, 3.8))
+    names = list(results)
+    w = 0.8 / len(names)
+    for i, name in enumerate(names):
+        vals = [results[name]["overall"][m] for m in metrics]
+        xs = [j + i * w for j in range(len(metrics))]
+        ax.bar(xs, vals, w, color=COLORS.get(name), label=LABELS.get(name, name))
+        for x, v in zip(xs, vals):
+            ax.text(x, v + 0.01, f"{v:.2f}", ha="center", fontsize=7)
+    ax.set_xticks([j + w * (len(names) - 1) / 2 for j in range(len(metrics))], ["Precision", "Recall", "F1", "F0.5"])
+    ax.set_ylim(0, 1.08)
+    _style(ax, "Test set: baseline vs. proposed", "Score")
+    ax.legend(fontsize=8, frameon=False, loc="lower right")
+    fig.tight_layout()
+    fig.savefig(out, dpi=200)
+    plt.close(fig)
+
+
+def per_category_f1(results: dict, categories: list[str], out: Path) -> None:
+    fig, ax = plt.subplots(figsize=(7.5, 3.8))
+    names = list(results)
+    w = 0.8 / len(names)
+    for i, name in enumerate(names):
+        vals = [results[name]["per_category"][c]["f0_5"] for c in categories]
+        xs = [j + i * w for j in range(len(categories))]
+        ax.bar(xs, vals, w, color=COLORS.get(name), label=LABELS.get(name, name))
+    ax.set_xticks([j + w * (len(names) - 1) / 2 for j in range(len(categories))], [c.title() for c in categories])
+    ax.set_ylim(0, 1.05)
+    _style(ax, "F0.5 per query category (test set)", "F0.5")
+    ax.legend(fontsize=8, frameon=False, loc="lower right")
+    fig.tight_layout()
+    fig.savefig(out, dpi=200)
+    plt.close(fig)
+
+
+def threshold_sweep(sweeps: dict, chosen: dict, global_t: float, out: Path) -> None:
+    """Precision/recall vs threshold for each category: shows why one threshold cannot fit all."""
+    fig, axes = plt.subplots(1, len(sweeps), figsize=(10, 3.4), sharey=True)
+    for ax, (cat, rows) in zip(axes, sweeps.items()):
+        t = [r["threshold"] for r in rows]
+        ax.plot(t, [r["precision"] for r in rows], color="#4a6fa5", label="Precision")
+        ax.plot(t, [r["recall"] for r in rows], color="#e0701f", label="Recall")
+        ax.axvline(chosen.get(cat, global_t), color="#222", ls="--", lw=1, label="Chosen (val)")
+        ax.axvline(global_t, color="#9aa5b1", ls=":", lw=1, label="Global (val)")
+        ax.set_title(cat.title(), fontsize=10)
+        ax.set_xlabel("Similarity threshold")
+        ax.spines[["top", "right"]].set_visible(False)
+    axes[0].set_ylabel("Validation score")
+    axes[0].legend(fontsize=7, frameon=False, loc="lower left")
+    fig.tight_layout()
+    fig.savefig(out, dpi=200)
+    plt.close(fig)
+
+
+def scaling(rows: list[dict], out: Path) -> None:
+    fig, ax = plt.subplots(figsize=(6, 3.4))
+    ax.plot([r["cache_entries"] for r in rows], [r["ms_per_lookup"] for r in rows], marker="o", color="#4a6fa5")
+    ax.set_xscale("log")
+    ax.set_xlabel("Cached questions (log scale)")
+    _style(ax, "FAISS lookup latency on EC2 t3.medium", "ms per lookup")
+    fig.tight_layout()
+    fig.savefig(out, dpi=200)
+    plt.close(fig)
+
+
+def e2e_latency(summary: dict, out: Path) -> None:
+    fig, ax = plt.subplots(figsize=(6.5, 3.6))
+    names = list(summary)
+    hit = [summary[n]["mean_hit_latency_ms"] or 0 for n in names]
+    miss = [summary[n]["mean_miss_latency_ms"] or 0 for n in names]
+    xs = range(len(names))
+    ax.bar([x - 0.2 for x in xs], miss, 0.4, color="#d97706", label="Miss (LLM called)")
+    ax.bar([x + 0.2 for x in xs], hit, 0.4, color="#1f9d55", label="Hit (served from cache)")
+    ax.set_yscale("log")
+    ax.set_xticks(list(xs), [LABELS.get(n, n) for n in names], fontsize=8)
+    _style(ax, "End-to-end latency on AWS (log scale)", "Mean latency (ms)")
+    ax.legend(fontsize=8, frameon=False)
+    fig.tight_layout()
+    fig.savefig(out, dpi=200)
+    plt.close(fig)

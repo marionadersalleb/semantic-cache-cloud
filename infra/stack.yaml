@@ -1,0 +1,141 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  CS489 Phase 2 - Category-aware semantic cache for LLM applications.
+  Builds the whole environment in one step (the AWS Academy sandbox is wiped after every session):
+  VPC + public subnet, security group, S3 bucket, CloudWatch log group and one EC2 instance
+  that installs the project, runs the offline experiment and starts the API.
+
+Parameters:
+  RepoUrl:
+    Type: String
+    Description: Public GitHub URL of this repository (https://github.com/<user>/semantic-cache-cloud.git)
+  InstanceType:
+    Type: String
+    Default: t3.medium
+    AllowedValues: [t3.small, t3.medium]   # largest types allowed in the sandbox
+  KeyName:
+    Type: AWS::EC2::KeyPair::KeyName
+    Default: vockey
+  AllowedCidr:
+    Type: String
+    Default: 0.0.0.0/0
+    Description: Who may reach SSH (22) and the API (8000). Narrow it to your own IP/32 if you can.
+  RunOffline:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: Run the offline experiment automatically during bootstrap
+  LatestAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+
+Resources:
+  # ---------------------------------------------------------------- network
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.20.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags: [{ Key: Name, Value: semcache-vpc }]
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags: [{ Key: Name, Value: semcache-igw }]
+  GatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref Vpc
+      InternetGatewayId: !Ref InternetGateway
+  PublicSubnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.20.1.0/24
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      MapPublicIpOnLaunch: true
+      Tags: [{ Key: Name, Value: semcache-public-subnet }]
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags: [{ Key: Name, Value: semcache-public-rt }]
+  DefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: GatewayAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+  SubnetRouteAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet
+      RouteTableId: !Ref PublicRouteTable
+  ApiSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: SSH and semantic-cache API
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - { IpProtocol: tcp, FromPort: 22, ToPort: 22, CidrIp: !Ref AllowedCidr, Description: SSH / EC2 Instance Connect }
+        - { IpProtocol: tcp, FromPort: 8000, ToPort: 8000, CidrIp: !Ref AllowedCidr, Description: FastAPI }
+      Tags: [{ Key: Name, Value: semcache-sg }]
+
+  # ---------------------------------------------------------------- storage + logs
+  DataBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Delete
+    Properties:
+      BucketName: !Sub semcache-${AWS::AccountId}-${AWS::Region}
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 }
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      Tags: [{ Key: Project, Value: CS489-semantic-cache }]
+  LogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /semcache
+      RetentionInDays: 7
+
+  # ---------------------------------------------------------------- compute
+  CacheServer:
+    Type: AWS::EC2::Instance
+    DependsOn: [DefaultRoute, LogGroup]
+    Properties:
+      ImageId: !Ref LatestAmiId
+      InstanceType: !Ref InstanceType
+      KeyName: !Ref KeyName
+      IamInstanceProfile: LabInstanceProfile      # pre-created by the sandbox (LabRole)
+      SubnetId: !Ref PublicSubnet
+      SecurityGroupIds: [!Ref ApiSecurityGroup]
+      BlockDeviceMappings:
+        - DeviceName: /dev/xvda
+          Ebs: { VolumeSize: 30, VolumeType: gp2, DeleteOnTermination: true }
+      Tags:
+        - { Key: Name, Value: semcache-server }
+        - { Key: Project, Value: CS489-semantic-cache }
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          exec > >(tee -a /var/log/semcache-bootstrap.log) 2>&1
+          dnf install -y git
+          git clone ${RepoUrl} /opt/semcache
+          bash /opt/semcache/infra/bootstrap.sh ${DataBucket} ${AWS::Region} ${RunOffline}
+
+Outputs:
+  PublicIp:
+    Value: !GetAtt CacheServer.PublicIp
+  DemoUrl:
+    Value: !Sub http://${CacheServer.PublicIp}:8000/
+  ApiDocs:
+    Value: !Sub http://${CacheServer.PublicIp}:8000/docs
+  Bucket:
+    Value: !Ref DataBucket
+  InstanceId:
+    Value: !Ref CacheServer

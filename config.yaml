@@ -1,0 +1,44 @@
+# Semantic Caching on AWS — experiment configuration.
+# Every run reads this file; values can be overridden with environment variables
+# listed next to each key (see src/semcache/config.py).
+
+seed: 42
+
+aws:
+  region: us-east-1               # SEMCACHE_REGION (the sandbox only allows us-east-1)
+  bucket: ""                      # SEMCACHE_BUCKET (set automatically on EC2 by CloudFormation)
+  log_group: /semcache            # SEMCACHE_LOG_GROUP
+  metrics_namespace: SemanticCache
+
+embedding_model: sentence-transformers/all-MiniLM-L6-v2   # 384-dim, ~90 MB, CPU friendly
+
+data:
+  pairs_per_category: 3000        # balanced 50 % duplicate / 50 % non-duplicate per category
+  split: [0.70, 0.15, 0.15]       # train / validation / test
+  min_chars: 8
+  max_chars: 600
+
+thresholds:
+  fixed_baseline: 0.80            # GPTCache-style fixed global threshold
+  grid_start: 0.50
+  grid_stop: 0.99
+  grid_step: 0.01
+  beta: 0.5                       # F-beta with beta < 1 weights precision (a wrong cached answer is worse than a miss)
+  min_val_pairs: 100              # categories with fewer validation pairs fall back to the global threshold
+
+llm:
+  provider: gemini                # gemini | mock   (SEMCACHE_LLM_PROVIDER)
+  model: gemini-2.5-flash-lite    # SEMCACHE_LLM_MODEL
+  max_output_tokens: 200
+  requests_per_minute: 12         # stay under the free-tier rate limit
+  price_input_per_1m: 0.10        # USD per 1M input tokens  (check Google's pricing page before reporting)
+  price_output_per_1m: 0.40       # USD per 1M output tokens
+  mock_latency_s: 1.2             # used only when provider = mock
+  ssm_key_parameter: /semcache/gemini_api_key
+
+simulation:
+  avg_output_tokens: 150          # assumed answer length for the offline cost estimate
+
+e2e:
+  n_pairs: 60                     # duplicate pairs per policy run: 60 originals + 60 paraphrases (+ 20 unrelated)
+  n_unrelated: 20
