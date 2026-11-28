@@ -8,9 +8,13 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 
-COLORS = {"baseline_fixed": "#9aa5b1", "baseline_tuned": "#4a6fa5", "proposed_category_aware": "#e0701f"}
+COLORS = {"baseline_fixed": "#b8c0ca", "baseline_tuned": "#7f93ad", "category_aware": "#4a6fa5",
+          "proposed_finetuned": "#e0701f", "proposed_finetuned_category_aware": "#f2a65a",
+          "proposed_category_aware": "#4a6fa5"}
 LABELS = {"baseline_fixed": "Baseline (fixed 0.80)", "baseline_tuned": "Baseline (tuned global)",
-          "proposed_category_aware": "Proposed (category-aware)"}
+          "category_aware": "Category-aware only", "proposed_finetuned": "Proposed (fine-tuned)",
+          "proposed_finetuned_category_aware": "Proposed + category-aware",
+          "proposed_category_aware": "Category-aware"}
 
 
 def _style(ax, title, ylabel):
@@ -71,6 +75,25 @@ def threshold_sweep(sweeps: dict, chosen: dict, global_t: float, out: Path) -> N
         ax.spines[["top", "right"]].set_visible(False)
     axes[0].set_ylabel("Validation score")
     axes[0].legend(fontsize=7, frameon=False, loc="lower left")
+    fig.tight_layout()
+    fig.savefig(out, dpi=200)
+    plt.close(fig)
+
+
+def similarity_shift(models: dict, out: Path) -> None:
+    """Mean cosine similarity of duplicate vs non-duplicate test pairs, before and after fine-tuning."""
+    cats = list(models["base"]["similarity_by_category"])
+    fig, ax = plt.subplots(figsize=(7.5, 3.8))
+    for i, c in enumerate(cats):
+        for j, (tag, shade) in enumerate((("base", "#7f93ad"), ("finetuned", "#e0701f"))):
+            s = models[tag]["similarity_by_category"][c]
+            x = i + (j - 0.5) * 0.3
+            ax.plot([x, x], [s["non_duplicate_mean"], s["duplicate_mean"]], color=shade, lw=6, solid_capstyle="butt",
+                    label=("Pre-trained" if tag == "base" else "Fine-tuned") if i == 0 else None)
+            ax.text(x, s["duplicate_mean"] + 0.015, f"gap {s['gap']:.2f}", ha="center", fontsize=7)
+    ax.set_xticks(range(len(cats)), [c.title() for c in cats])
+    _style(ax, "Separation between duplicate (top) and non-duplicate (bottom) pairs", "Mean cosine similarity")
+    ax.legend(fontsize=8, frameon=False, loc="lower right")
     fig.tight_layout()
     fig.savefig(out, dpi=200)
     plt.close(fig)

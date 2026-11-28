@@ -32,19 +32,35 @@ def build_state(cfg: dict, embedder=None, llm=None) -> dict:
         s3_download_dir(cfg, "artifacts", art)
     if (art / "thresholds.json").exists():
         policies = load_policies(art / "thresholds.json")
-        categorizer = CentroidCategorizer.load(art / "categorizer.json")
     else:  # service can still start before the offline experiment has run
         log.warning("no tuned artifacts found; serving the fixed baseline only")
         policies = {"baseline_fixed": ThresholdPolicy("baseline_fixed", cfg["thresholds"]["fixed_baseline"])}
-        categorizer = None
-    if embedder is None:
-        from .embedder import Embedder
 
-        embedder = Embedder(cfg["embedding_model"])
+    # one embedding model + categoriser per model tag (base / finetuned)
+    embedders, categorizers = {}, {}
+    for tag in sorted({p.model for p in policies.values()}):
+        model_path = cfg["embedding_model"] if tag == "base" else str(art / f"model_{tag}")
+        if embedder is not None:
+            embedders[tag] = embedder
+        elif tag == "base" or (art / f"model_{tag}").exists():
+            from .embedder import Embedder
+
+            embedders[tag] = Embedder(model_path)
+        else:
+            log.warning("model %s missing; dropping its policies", tag)
+            continue
+        for f in (art / f"categorizer_{tag}.json", art / "categorizer.json"):
+            if f.exists():
+                categorizers[tag] = CentroidCategorizer.load(f)
+                break
+    policies = {n: p for n, p in policies.items() if p.model in embedders}
+
     llm = llm or make_llm(cfg)
     metrics = Metrics(cfg)
-    caches = {name: SemanticCache(embedder, categorizer, pol, llm, metrics) for name, pol in policies.items()}
-    return {"cfg": cfg, "caches": caches, "metrics": metrics, "llm": llm.name}
+    caches = {name: SemanticCache(embedders[pol.model], categorizers.get(pol.model), pol, llm, metrics)
+              for name, pol in policies.items()}
+    default = next((n for n in ("proposed_finetuned", "category_aware", "baseline_tuned") if n in caches), next(iter(caches)))
+    return {"cfg": cfg, "caches": caches, "metrics": metrics, "llm": llm.name, "default": default}
 
 
 @asynccontextmanager
@@ -63,17 +79,18 @@ app = FastAPI(title="Category-Aware Semantic Cache", lifespan=lifespan)
 
 class AskRequest(BaseModel):
     query: str
-    policy: str = "proposed_category_aware"
+    policy: str | None = None      # default: the proposed policy
 
 
 @app.get("/health")
 def health():
     return {"status": "ok", "llm": STATE.get("llm"), "policies": list(STATE.get("caches", {})),
-            "instance": os.environ.get("INSTANCE_ID", "local")}
+            "default_policy": STATE.get("default"), "instance": os.environ.get("INSTANCE_ID", "local")}
 
 
 @app.post("/ask")
 def ask(req: AskRequest):
+    req.policy = req.policy or STATE["default"]
     cache = STATE["caches"].get(req.policy)
     if cache is None:
         raise HTTPException(404, f"unknown policy; choose one of {list(STATE['caches'])}")
@@ -117,7 +134,7 @@ h1{font-size:26px}textarea{width:100%;font:16px system-ui;padding:10px}select,bu
 <script>
 fetch('/health').then(r=>r.json()).then(h=>{const s=document.getElementById('p');
 h.policies.forEach(x=>{const o=document.createElement('option');o.value=x;o.textContent=x;s.appendChild(o)});
-s.value=h.policies.includes('proposed_category_aware')?'proposed_category_aware':h.policies[0]});
+s.value=h.default_policy||h.policies[0]});
 function esc(t){return String(t).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 async function ask(){const r=await fetch('/ask',{method:'POST',headers:{'Content-Type':'application/json'},
 body:JSON.stringify({query:document.getElementById('q').value,policy:document.getElementById('p').value})});

@@ -26,8 +26,15 @@ thresholds:
   beta: 0.5                       # F-beta with beta < 1 weights precision (a wrong cached answer is worse than a miss)
   min_val_pairs: 100              # categories with fewer validation pairs fall back to the global threshold
 
+finetune:                         # proposed approach: domain-adapted embeddings
+  enabled: true
+  epochs: 1
+  batch_size: 16
+  learning_rate: 2.0e-5
+  margin: 0.5                     # OnlineContrastiveLoss margin (cosine distance)
+
 llm:
-  provider: gemini                # gemini | mock   (SEMCACHE_LLM_PROVIDER)
+  provider: gemini               # gemini | mock   (SEMCACHE_LLM_PROVIDER)
   model: gemini-2.5-flash-lite    # SEMCACHE_LLM_MODEL
   max_output_tokens: 200
   requests_per_minute: 12         # stay under the free-tier rate limit

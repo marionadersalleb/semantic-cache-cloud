@@ -87,3 +87,13 @@ def test_api_with_fakes():
         assert client.post("/ask", json={"query": "reverse a list in python now", "policy": pol}).json()["hit"] is True
         assert client.get("/stats").json()[pol]["hits"] == 1
         assert "Semantic" in client.get("/").text
+
+
+def test_leakage_filter():
+    from semcache.finetune import leakage_free_train
+
+    tr = pd.DataFrame({"q1": ["a b", "c d", "e f"], "q2": ["x", "y", "Test Q"], "label": [1, 0, 1]})
+    va = pd.DataFrame({"q1": ["c d"], "q2": ["zz"]})
+    te = pd.DataFrame({"q1": ["qq"], "q2": ["test q"]})
+    kept, removed = leakage_free_train(tr, va, te)
+    assert removed == 2 and kept.q1.tolist() == ["a b"]

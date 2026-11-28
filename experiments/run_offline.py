@@ -47,7 +47,15 @@ def _embed(embedder, splits) -> tuple[dict, dict]:
     return emb, timing
 
 
-def run(cfg: dict, embedder, splits: dict[str, pd.DataFrame], scaling_sizes=(1_000, 10_000, 50_000, 100_000)) -> tuple[dict, dict, CentroidCategorizer]:
+BASE_NAMES = {"baseline_fixed": "baseline_fixed", "baseline_tuned": "baseline_tuned",
+              "proposed_category_aware": "category_aware"}
+FT_NAMES = {"baseline_tuned": "proposed_finetuned", "proposed_category_aware": "proposed_finetuned_category_aware"}
+
+
+def run(cfg: dict, embedder, splits: dict[str, pd.DataFrame], model_tag: str = "base",
+        names: dict | None = None) -> tuple[dict, dict, CentroidCategorizer]:
+    """Evaluate one embedding model. `names` maps internal policy names to report names (unlisted ones are dropped)."""
+    names = names or BASE_NAMES
     emb, timing = _embed(embedder, splits)
     tr, va, te = splits["train"], splits["val"], splits["test"]
 
@@ -63,7 +71,12 @@ def run(cfg: dict, embedder, splits: dict[str, pd.DataFrame], scaling_sizes=(1_0
     y = {k: splits[k].label.to_numpy() for k in splits}
 
     # 2. thresholds tuned on validation only
-    policies, tuning = build_policies(sims["val"], y["val"], val_pred, cfg["thresholds"])
+    raw_policies, tuning = build_policies(sims["val"], y["val"], val_pred, cfg["thresholds"])
+    policies = {}
+    for internal, public in names.items():
+        p = raw_policies[internal]
+        p.name, p.model = public, model_tag
+        policies[public] = p
     g = grid(cfg["thresholds"])
     sweeps = {c: sweep(sims["val"][va.category.to_numpy() == c], y["val"][va.category.to_numpy() == c], g)
               for c in sorted(va.category.unique())}
@@ -84,30 +97,40 @@ def run(cfg: dict, embedder, splits: dict[str, pd.DataFrame], scaling_sizes=(1_0
                              price_in=cfg["llm"]["price_input_per_1m"], price_out=cfg["llm"]["price_output_per_1m"])
         results[name] = {"policy": pol.to_dict(), "overall": overall, "per_category": per_cat, "simulation": sim}
 
-    prop = results["proposed_category_aware"]
-    improvement = {}
-    for base in ("baseline_fixed", "baseline_tuned"):
-        b = results[base]
-        improvement[base] = {
-            m: _rel(b["overall"][m], prop["overall"][m]) for m in ("precision", "recall", "f1", "f0_5", "accuracy")
-        }
-        improvement[base]["false_hit_rate"] = _rel(b["simulation"]["false_hit_rate"], prop["simulation"]["false_hit_rate"])
-        improvement[base]["llm_calls"] = _rel(b["simulation"]["llm_calls"], prop["simulation"]["llm_calls"])
+    sim_stats = {}
+    for c in categories:
+        m = te.category.to_numpy() == c
+        s, lab = sims["test"][m], y["test"][m]
+        dup, non = float(s[lab == 1].mean()), float(s[lab == 0].mean())
+        sim_stats[c] = {"duplicate_mean": dup, "non_duplicate_mean": non, "gap": dup - non}
 
     report = {
+        "model": model_tag,
+        "similarity_by_category": sim_stats,
         "embedding_timing": timing,
         "categorizer": {"test_accuracy": cat_acc, "confusion": confusion},
         "tuning": tuning,
         "results": results,
-        "improvement_pct_vs": improvement,
         "sweeps": sweeps,
-        "lookup_scaling": lookup_scaling(embedder.dim, sizes=scaling_sizes, seed=cfg["seed"]),
     }
     return report, policies, cat
 
 
 def _rel(base: float, new: float) -> float | None:
     return round(100.0 * (new - base) / base, 2) if base else None
+
+
+def improvements(results: dict, proposed: str, baselines=("baseline_fixed", "baseline_tuned", "category_aware")) -> dict:
+    prop = results[proposed]
+    out = {}
+    for base in baselines:
+        if base not in results:
+            continue
+        b = results[base]
+        out[base] = {m: _rel(b["overall"][m], prop["overall"][m]) for m in ("precision", "recall", "f1", "f0_5", "accuracy")}
+        out[base]["false_hit_rate"] = _rel(b["simulation"]["false_hit_rate"], prop["simulation"]["false_hit_rate"])
+        out[base]["llm_calls"] = _rel(b["simulation"]["llm_calls"], prop["simulation"]["llm_calls"])
+    return out
 
 
 def table_iii(report: dict) -> pd.DataFrame:
@@ -163,6 +186,8 @@ def main(argv=None) -> dict:
     ap = argparse.ArgumentParser()
     ap.add_argument("--test", action="store_true", help="synthetic data + hash embedder, no downloads")
     ap.add_argument("--skip-upload", action="store_true")
+    ap.add_argument("--finetune-smoke", action="store_true",
+                    help="fine-tune on only 200 pairs to check the training path quickly")
     args = ap.parse_args(argv)
 
     cfg = load_config()
@@ -192,26 +217,63 @@ def main(argv=None) -> dict:
         splits = data_mod.load_splits(p["data_processed"])
         embedder = Embedder(cfg["embedding_model"])
 
-    report, policies, cat = run(cfg, embedder, splits,
-                                scaling_sizes=(1_000, 5_000) if args.test else (1_000, 10_000, 50_000, 100_000))
-    report.update(run_id=run_id, seed=cfg["seed"], embedding_model=embedder.name, data=data_summary,
-                  environment=environment(), total_seconds=round(time.perf_counter() - started, 1),
-                  config=cfg)
+    # ---- (a) pre-trained model: baselines + category-aware ablation
+    base_report, policies, cat = run(cfg, embedder, splits, "base", BASE_NAMES)
+    results = dict(base_report["results"])
+    models = {"base": {k: v for k, v in base_report.items() if k != "results"}}
+    cats_by_model = {"base": cat}
+
+    # ---- (b) proposed: fine-tuned model (domain-adapted embeddings)
+    ft_report_meta = None
+    if cfg.get("finetune", {}).get("enabled") and (not args.test or args.finetune_smoke):
+        try:
+            from semcache.embedder import Embedder
+            from semcache.finetune import finetune, leakage_free_train
+
+            train_ft, removed = leakage_free_train(splits["train"], splits["val"], splits["test"])
+            ft_dir = p["artifacts"] / "model_finetuned"
+            ft_info = finetune(cfg, train_ft, ft_dir, max_pairs=200 if args.finetune_smoke else None)
+            ft_info["pairs_removed_for_leakage"] = removed
+            ft_embedder = Embedder(str(ft_dir))
+            ft_embedder.name = f"{cfg['embedding_model']} (fine-tuned)"
+            ft_report, ft_policies, ft_cat = run(cfg, ft_embedder, splits, "finetuned", FT_NAMES)
+            results.update(ft_report["results"])
+            policies.update(ft_policies)
+            cats_by_model["finetuned"] = ft_cat
+            ft_report_meta = {k: v for k, v in ft_report.items() if k != "results"} | {"training": ft_info}
+            models["finetuned"] = ft_report_meta
+        except Exception:  # keep the baseline results even if fine-tuning fails
+            log.exception("fine-tuning failed; continuing with the pre-trained model only")
+
+    proposed = "proposed_finetuned" if "proposed_finetuned" in results else "category_aware"
+    report = {
+        "run_id": run_id, "seed": cfg["seed"], "embedding_model": embedder.name, "data": data_summary,
+        "results": results, "proposed": proposed, "improvement_pct_vs": improvements(results, proposed),
+        "models": models,
+        "lookup_scaling": lookup_scaling(embedder.dim, sizes=(1_000, 5_000) if args.test else (1_000, 10_000, 50_000, 100_000),
+                                         seed=cfg["seed"]),
+        "environment": environment(), "total_seconds": round(time.perf_counter() - started, 1), "config": cfg,
+    }
 
     out = p["results"] / f"offline_{run_id}"
     out.mkdir(parents=True, exist_ok=True)
     (out / "results.json").write_text(json.dumps(report, indent=2, default=float))
     table_iii(report).to_csv(out / "table_iii.csv", index=False)
     save_policies(policies, p["artifacts"] / "thresholds.json")
-    cat.save(p["artifacts"] / "categorizer.json")
+    for tag, c in cats_by_model.items():
+        c.save(p["artifacts"] / f"categorizer_{tag}.json")
 
     import plots
 
     cats = sorted(splits["test"].category.unique())
-    plots.metric_bars(report["results"], out / "fig_metrics.png")
-    plots.per_category_f1(report["results"], cats, out / "fig_per_category.png")
-    plots.threshold_sweep(report["sweeps"], policies["proposed_category_aware"].per_category,
+    plots.metric_bars(results, out / "fig_metrics.png")
+    plots.per_category_f1(results, cats, out / "fig_per_category.png")
+    plots.threshold_sweep(models["base"]["sweeps"], policies["category_aware"].per_category,
                           policies["baseline_tuned"].default, out / "fig_threshold_sweep.png")
+    if "finetuned" in models:
+        plots.threshold_sweep(models["finetuned"]["sweeps"], policies["proposed_finetuned_category_aware"].per_category,
+                              policies["proposed_finetuned"].default, out / "fig_threshold_sweep_finetuned.png")
+        plots.similarity_shift(models, out / "fig_similarity_gap.png")
     plots.scaling(report["lookup_scaling"], out / "fig_lookup_scaling.png")
 
     if not args.skip_upload and not args.test:

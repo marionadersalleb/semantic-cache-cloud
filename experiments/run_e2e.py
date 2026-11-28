@@ -63,7 +63,7 @@ def summarise(df: pd.DataFrame, price_in: float, price_out: float) -> dict:
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--url", default="http://localhost:8000")
-    ap.add_argument("--policies", nargs="+", default=["baseline_fixed", "baseline_tuned", "proposed_category_aware"])
+    ap.add_argument("--policies", nargs="+", default=["baseline_fixed", "baseline_tuned", "proposed_finetuned"])
     args = ap.parse_args(argv)
 
     cfg = load_config()
@@ -75,6 +75,10 @@ def main(argv=None):
     out.mkdir(parents=True, exist_ok=True)
 
     health = requests.get(f"{args.url}/health", timeout=10).json()
+    missing = [p for p in args.policies if p not in health["policies"]]
+    if missing:
+        print(f"skipping policies not served by the API: {missing}")
+    args.policies = [p for p in args.policies if p in health["policies"]]
     all_rows, summary = [], {}
     for pol in args.policies:
         requests.post(f"{args.url}/reset", params={"policy": pol}, timeout=10)

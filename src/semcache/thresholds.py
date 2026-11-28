@@ -63,6 +63,7 @@ class ThresholdPolicy:
     name: str
     default: float
     per_category: dict[str, float] = field(default_factory=dict)
+    model: str = "base"          # which embedding model the thresholds belong to: base | finetuned
 
     def threshold(self, category: str | None = None) -> float:
         return self.per_category.get(category, self.default) if category else self.default
@@ -71,11 +72,11 @@ class ThresholdPolicy:
         return np.array([self.threshold(c) for c in categories], dtype=np.float64)
 
     def to_dict(self) -> dict:
-        return {"name": self.name, "default": self.default, "per_category": self.per_category}
+        return {"name": self.name, "default": self.default, "per_category": self.per_category, "model": self.model}
 
     @classmethod
     def from_dict(cls, d: dict) -> "ThresholdPolicy":
-        return cls(d["name"], d["default"], d.get("per_category", {}))
+        return cls(d["name"], d["default"], d.get("per_category", {}), d.get("model", "base"))
 
 
 def build_policies(val_sims, val_labels, val_pred_cats, cfg_t: dict) -> tuple[dict, dict]:
