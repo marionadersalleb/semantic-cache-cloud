@@ -36,7 +36,7 @@ finetune:                         # proposed approach: domain-adapted embeddings
 
 llm:
   provider: gemini               # gemini | mock   (SEMCACHE_LLM_PROVIDER)
-  model: gemini-2.5-flash-lite    # SEMCACHE_LLM_MODEL
+  model: gemini-3.1-flash-lite    # SEMCACHE_LLM_MODEL
   max_output_tokens: 200
   requests_per_minute: 12         # stay under the free-tier rate limit
   price_input_per_1m: 0.10        # USD per 1M input tokens  (check Google's pricing page before reporting)
