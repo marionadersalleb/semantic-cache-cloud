@@ -1,8 +1,10 @@
 #!/bin/bash
-# Runs once on the EC2 instance (called from the CloudFormation UserData).
-# usage: bootstrap.sh <bucket> <region> <run_offline:true|false> [s3 uri of the Gemini key]
+# Runs once on an EC2 instance (called from the CloudFormation UserData / launch template).
+# usage: bootstrap.sh <bucket> <region> <run_offline:true|false> [s3 uri of the Gemini key] [mode]
+#   mode = serve  : Auto Scaling web instance - downloads the tuned artifacts from S3 and starts the API
+#          worker : experiment instance - runs the offline experiment, uploads results, then stops itself
 set -euxo pipefail
-BUCKET="$1"; REGION="$2"; RUN_OFFLINE="${3:-true}"; KEY_URI="${4:-}"
+BUCKET="$1"; REGION="$2"; RUN_OFFLINE="${3:-true}"; KEY_URI="${4:-}"; MODE="${5:-serve}"
 APP=/opt/semcache
 LOG=/var/log/semcache-bootstrap.log
 upload_log() { aws s3 cp "$LOG" "s3://$BUCKET/logs/bootstrap.log" --region "$REGION" || true; }
@@ -43,6 +45,15 @@ if [ "$RUN_OFFLINE" = "true" ]; then
   sudo -u ec2-user bash -c "set -a; source /etc/semcache.env; set +a; cd $APP && .venv/bin/python experiments/run_offline.py" \
     2>&1 | tee -a /var/log/semcache-offline.log
   aws s3 cp /var/log/semcache-offline.log "s3://$BUCKET/logs/offline.log" --region "$REGION" || true
+fi
+
+# worker: the job is done -> upload logs and stop the instance (no idle compute)
+if [ "$MODE" = "worker" ]; then
+  touch $APP/BOOTSTRAP_DONE
+  echo "worker finished at $(date -u); stopping the instance"
+  upload_log
+  shutdown -h +1
+  exit 0
 fi
 
 # 5. API as a systemd service

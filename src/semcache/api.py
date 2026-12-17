@@ -66,7 +66,7 @@ def build_state(cfg: dict, embedder=None, llm=None) -> dict:
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     cfg = load_config()
-    setup_logging(cfg, "api")
+    setup_logging(cfg, f"api-{os.environ.get('INSTANCE_ID', 'local')}")
     if not STATE:
         STATE.update(build_state(cfg))
     log.info("API ready: policies=%s llm=%s", list(STATE["caches"]), STATE["llm"])
@@ -100,6 +100,18 @@ def ask(req: AskRequest):
     log.info("ask policy=%s hit=%s sim=%.3f cat=%s latency_ms=%.1f", req.policy, result["hit"],
              result["similarity"], result["category"], result["latency_ms"])
     return result
+
+
+@app.post("/lookup")
+def lookup(req: AskRequest):
+    """Cache lookup without the LLM (used by the load test that drives Auto Scaling)."""
+    req.policy = req.policy or STATE["default"]
+    cache = STATE["caches"].get(req.policy)
+    if cache is None:
+        raise HTTPException(404, f"unknown policy; choose one of {list(STATE['caches'])}")
+    if not req.query.strip():
+        raise HTTPException(400, "empty query")
+    return cache.lookup(req.query.strip())
 
 
 @app.get("/stats")

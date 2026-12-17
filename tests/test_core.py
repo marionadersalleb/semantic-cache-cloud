@@ -86,6 +86,8 @@ def test_api_with_fakes():
         assert client.post("/ask", json={"query": "reverse a list in python", "policy": pol}).json()["hit"] is False
         assert client.post("/ask", json={"query": "reverse a list in python now", "policy": pol}).json()["hit"] is True
         assert client.get("/stats").json()[pol]["hits"] == 1
+        lk = client.post("/lookup", json={"query": "reverse a list in python please", "policy": pol}).json()
+        assert lk["would_hit"] is True and client.get("/stats").json()[pol]["queries"] == 2   # lookup stores nothing
         assert "Semantic" in client.get("/").text
 
 

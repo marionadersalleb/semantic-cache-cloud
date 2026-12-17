@@ -58,6 +58,24 @@ class SemanticCache:
         self._record(result)
         return result
 
+    def lookup(self, query: str) -> dict:
+        """Embed, categorise and search only: never calls the LLM and never stores anything.
+        Used by the load test so that it measures the cache's own compute, not the LLM rate limit."""
+        t0 = time.perf_counter()
+        emb = self.embedder.encode([query])
+        category = str(self.categorizer.predict(emb)[0]) if self.categorizer else None
+        threshold = self.policy.threshold(category)
+        with self.lock:
+            sim, idx = -1.0, -1
+            if self.index.ntotal:
+                d, i = self.index.search(emb, 1)
+                sim, idx = float(d[0, 0]), int(i[0, 0])
+        ms = round((time.perf_counter() - t0) * 1000, 2)
+        if self.metrics:
+            self.metrics.put("LookupLatencyMs", ms, "Milliseconds", Policy=self.policy.name)
+        return {"query": query, "category": category, "threshold": threshold, "similarity": round(sim, 4),
+                "would_hit": idx >= 0 and sim >= threshold, "latency_ms": ms, "policy": self.policy.name}
+
     def _record(self, r: dict) -> None:
         with self.lock:
             self.stats["queries"] += 1

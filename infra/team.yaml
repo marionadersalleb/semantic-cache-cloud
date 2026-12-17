@@ -1,0 +1,61 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  CS489 - one IAM user per team member, in a group with read-only access plus the few actions needed to
+  run the project scripts from CloudShell. Deployed separately from the main stack by infra/team.sh.
+
+Parameters:
+  MarioPassword:
+    Type: String
+    NoEcho: true
+    MinLength: 12
+  AbanoubPassword:
+    Type: String
+    NoEcho: true
+    MinLength: 12
+
+Resources:
+  TeamGroup:
+    Type: AWS::IAM::Group
+    Properties:
+      GroupName: semcache-team
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/ReadOnlyAccess          # see every resource of the project in the console
+        - arn:aws:iam::aws:policy/AWSCloudShellFullAccess  # run status.sh / collect_results.sh / load_test.py
+      Policies:
+        - PolicyName: semcache-operate
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: StartStopProjectInstances
+                Effect: Allow
+                Action: [ec2:StartInstances, ec2:StopInstances, autoscaling:SetDesiredCapacity, autoscaling:UpdateAutoScalingGroup]
+                Resource: "*"
+                Condition: { StringEquals: { "aws:ResourceTag/Project": CS489-semantic-cache } }
+              - Sid: ProjectBucketReadWrite
+                Effect: Allow
+                Action: [s3:GetObject, s3:PutObject]
+                Resource: !Sub arn:aws:s3:::semcache-${AWS::AccountId}-${AWS::Region}/*
+              - Sid: OwnPassword
+                Effect: Allow
+                Action: [iam:ChangePassword, iam:GetAccountPasswordPolicy]
+                Resource: "*"
+  Mario:
+    Type: AWS::IAM::User
+    Properties:
+      UserName: mario.nader
+      Groups: [!Ref TeamGroup]
+      LoginProfile: { Password: !Ref MarioPassword, PasswordResetRequired: true }
+      Tags: [{ Key: Project, Value: CS489-semantic-cache }]
+  Abanoub:
+    Type: AWS::IAM::User
+    Properties:
+      UserName: abanoub.elwy
+      Groups: [!Ref TeamGroup]
+      LoginProfile: { Password: !Ref AbanoubPassword, PasswordResetRequired: true }
+      Tags: [{ Key: Project, Value: CS489-semantic-cache }]
+
+Outputs:
+  SignInUrl:
+    Value: !Sub https://${AWS::AccountId}.signin.aws.amazon.com/console
+  Users:
+    Value: mario.nader, abanoub.elwy

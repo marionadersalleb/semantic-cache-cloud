@@ -75,18 +75,19 @@ def main(argv=None):
     out = p["results"] / f"e2e_{run_id}"
     out.mkdir(parents=True, exist_ok=True)
 
-    health = requests.get(f"{args.url}/health", timeout=10).json()
+    http = requests.Session()   # keeps the load balancer's stickiness cookie: every request reaches the same cache
+    health = http.get(f"{args.url}/health", timeout=10).json()
     missing = [p for p in args.policies if p not in health["policies"]]
     if missing:
         print(f"skipping policies not served by the API: {missing}")
     args.policies = [p for p in args.policies if p in health["policies"]]
     all_rows, summary = [], {}
     for pol in args.policies:
-        requests.post(f"{args.url}/reset", params={"policy": pol}, timeout=10)
+        http.post(f"{args.url}/reset", params={"policy": pol}, timeout=10)
         rows = []
         for i, q in enumerate(queries.itertuples(), 1):
             t0 = time.perf_counter()
-            r = requests.post(f"{args.url}/ask", json={"query": q.query, "policy": pol}, timeout=120).json()
+            r = http.post(f"{args.url}/ask", json={"query": q.query, "policy": pol}, timeout=120).json()
             rows.append({**q._asdict(), "policy": pol, "hit": r["hit"], "similarity": r["similarity"],
                          "predicted_category": r["category"], "threshold": r["threshold"],
                          "latency_ms": r["latency_ms"], "client_latency_ms": (time.perf_counter() - t0) * 1000,

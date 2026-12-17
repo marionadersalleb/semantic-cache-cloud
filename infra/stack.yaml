@@ -1,41 +1,51 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Description: >
-  CS489 Phase 2 - Category-aware semantic cache for LLM applications.
-  Builds the whole environment in one step on a personal AWS account (Free plan, any allowed region):
-  VPC + public subnet, security group, S3 bucket, CloudWatch log group, an IAM role for the
-  instance and one EC2 instance that installs the project, runs the offline experiment and starts the API.
+  CS489 Phase 2 - Category-aware and fine-tuned semantic cache for LLM applications (architecture v2).
+  One stack builds the whole environment: a VPC across two Availability Zones (public subnets for the
+  load balancer and NAT gateway, private subnets for the instances), an Application Load Balancer in front of
+  an EC2 Auto Scaling group, an optional experiment (worker) instance, a versioned S3 data bucket, a Lambda
+  function that summarises every experiment, least-privilege IAM roles, and CloudWatch logs, alarms and a dashboard.
 
 Parameters:
   CodeUri:
     Type: String
     Description: s3://bucket/key of the project tarball uploaded by deploy.sh (or a public git URL ending in .git)
-  InstanceType:
+  ServeInstanceType:
     Type: String
-    Default: m7i-flex.large                 # 2 vCPU / 8 GB, Free-plan eligible (deploy.sh falls back if unavailable)
+    Default: c7i-flex.large                # 2 vCPU / 4 GB: enough for two MiniLM models + FAISS, Free-plan eligible
     AllowedValues: [t3.small, c7i-flex.large, m7i-flex.large]
-  KeyName:
+  WorkerInstanceType:
     Type: String
-    Default: ""
-    Description: Optional EC2 key pair. Leave empty and connect with EC2 Instance Connect or Session Manager.
-  AllowedCidr:
-    Type: String
-    Default: 0.0.0.0/0
-    Description: Who may reach SSH (22) and the API (8000). Narrow it to your own IP/32 if you can.
-  RunOffline:
-    Type: String
-    Default: "true"
-    AllowedValues: ["true", "false"]
-    Description: Run the offline experiment automatically during bootstrap
+    Default: m7i-flex.large                # 2 vCPU / 8 GB: fine-tuning needs the extra memory
+    AllowedValues: [c7i-flex.large, m7i-flex.large]
   LatestAmiId:
     Type: AWS::EC2::Image::Id
     Description: Amazon Linux 2023 x86_64 AMI for this region (looked up by deploy.sh)
+  RunWorker:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: Start the experiment instance (it runs the offline experiment, writes S3, then stops itself)
+  MinSize:
+    Type: Number
+    Default: 1
+  DesiredCapacity:
+    Type: Number
+    Default: 2
+  MaxSize:
+    Type: Number
+    Default: 4
+  CpuTarget:
+    Type: Number
+    Default: 50
+    Description: Target average CPU (%) for the target-tracking scaling policy
 
 Conditions:
-  HasKey: !Not [!Equals [!Ref KeyName, ""]]
+  StartWorker: !Equals [!Ref RunWorker, "true"]
 
 Resources:
-  # ---------------------------------------------------------------- identity (least-privilege role for the instance)
-  InstanceRole:
+  # ================================================================ identity
+  InstanceRole:                       # assumed by every EC2 instance: no access keys anywhere
     Type: AWS::IAM::Role
     Properties:
       AssumeRolePolicyDocument:
@@ -43,7 +53,7 @@ Resources:
         Statement:
           - { Effect: Allow, Principal: { Service: ec2.amazonaws.com }, Action: sts:AssumeRole }
       ManagedPolicyArns:
-        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore     # Session Manager shell instead of SSH
       Policies:
         - PolicyName: semcache-least-privilege
           PolicyDocument:
@@ -61,24 +71,18 @@ Resources:
                 Action: [s3:GetObject]
                 Resource: !Sub arn:aws:s3:::semcache-code-${AWS::AccountId}-${AWS::Region}/*
               - Effect: Allow
-                Action: [ssm:GetParameter]
-                Resource: !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/semcache/*
-              - Effect: Allow
-                Action: [kms:Decrypt]
-                Resource: "*"
-                Condition: { StringEquals: { "kms:ViaService": !Sub "ssm.${AWS::Region}.amazonaws.com" } }
-              - Effect: Allow
                 Action: [cloudwatch:PutMetricData]
                 Resource: "*"
+                Condition: { StringEquals: { "cloudwatch:namespace": SemanticCache } }
               - Effect: Allow
-                Action: [logs:CreateLogStream, logs:PutLogEvents, logs:DescribeLogStreams, logs:CreateLogGroup]
+                Action: [logs:CreateLogStream, logs:PutLogEvents, logs:DescribeLogStreams]
                 Resource: !Sub arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/semcache*
   InstanceProfile:
     Type: AWS::IAM::InstanceProfile
     Properties:
       Roles: [!Ref InstanceRole]
 
-  # ---------------------------------------------------------------- network
+  # ================================================================ network: 2 AZs, public + private subnets
   Vpc:
     Type: AWS::EC2::VPC
     Properties:
@@ -95,15 +99,39 @@ Resources:
     Properties:
       VpcId: !Ref Vpc
       InternetGatewayId: !Ref InternetGateway
-  PublicSubnet:
+
+  PublicSubnet:                       # public subnet 1 (AZ a): load balancer + NAT gateway
     Type: AWS::EC2::Subnet
     Properties:
       VpcId: !Ref Vpc
       CidrBlock: 10.20.1.0/24
       AvailabilityZone: !Select [0, !GetAZs ""]
-      MapPublicIpOnLaunch: true
-      Tags: [{ Key: Name, Value: semcache-public-subnet }]
-  PublicRouteTable:
+      MapPublicIpOnLaunch: false
+      Tags: [{ Key: Name, Value: semcache-public-a }]
+  PublicSubnetB:                      # public subnet 2 (AZ b): load balancer
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.20.2.0/24
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      MapPublicIpOnLaunch: false
+      Tags: [{ Key: Name, Value: semcache-public-b }]
+  PrivateSubnetA:                     # private subnet 1 (AZ a): web instances + worker
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.20.11.0/24
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      Tags: [{ Key: Name, Value: semcache-private-a }]
+  PrivateSubnetB:                     # private subnet 2 (AZ b): web instances
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.20.12.0/24
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      Tags: [{ Key: Name, Value: semcache-private-b }]
+
+  PublicRouteTable:                   # 0.0.0.0/0 -> internet gateway
     Type: AWS::EC2::RouteTable
     Properties:
       VpcId: !Ref Vpc
@@ -120,22 +148,83 @@ Resources:
     Properties:
       SubnetId: !Ref PublicSubnet
       RouteTableId: !Ref PublicRouteTable
-  ApiSecurityGroup:
+  PublicSubnetBRouteAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnetB
+      RouteTableId: !Ref PublicRouteTable
+
+  NatEip:
+    Type: AWS::EC2::EIP
+    DependsOn: GatewayAttachment
+    Properties:
+      Domain: vpc
+      Tags: [{ Key: Name, Value: semcache-nat-eip }]
+  NatGateway:                         # private instances reach PyPI, Hugging Face, Gemini and AWS APIs through it
+    Type: AWS::EC2::NatGateway
+    Properties:
+      AllocationId: !GetAtt NatEip.AllocationId
+      SubnetId: !Ref PublicSubnet
+      Tags: [{ Key: Name, Value: semcache-nat }]
+  PrivateRouteTable:                  # 0.0.0.0/0 -> NAT gateway (outbound only)
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags: [{ Key: Name, Value: semcache-private-rt }]
+  PrivateDefaultRoute:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref NatGateway
+  PrivateSubnetARouteAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnetA
+      RouteTableId: !Ref PrivateRouteTable
+  PrivateSubnetBRouteAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnetB
+      RouteTableId: !Ref PrivateRouteTable
+
+  AlbSecurityGroup:                   # the only thing reachable from the internet: HTTP 80 on the load balancer
     Type: AWS::EC2::SecurityGroup
     Properties:
-      GroupDescription: SSH and semantic-cache API
+      GroupDescription: semcache load balancer - HTTP from the internet
       VpcId: !Ref Vpc
       SecurityGroupIngress:
-        - { IpProtocol: tcp, FromPort: 22, ToPort: 22, CidrIp: !Ref AllowedCidr, Description: SSH / EC2 Instance Connect }
-        - { IpProtocol: tcp, FromPort: 8000, ToPort: 8000, CidrIp: !Ref AllowedCidr, Description: FastAPI }
-      Tags: [{ Key: Name, Value: semcache-sg }]
+        - { IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 0.0.0.0/0, Description: HTTP to the demo and API }
+      Tags: [{ Key: Name, Value: semcache-alb-sg }]
+  AppSecurityGroup:                   # web instances: port 8000 from the load balancer only, no SSH at all
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: semcache web instances - API port from the load balancer only
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - { IpProtocol: tcp, FromPort: 8000, ToPort: 8000, SourceSecurityGroupId: !Ref AlbSecurityGroup, Description: FastAPI from the ALB }
+      Tags: [{ Key: Name, Value: semcache-app-sg }]
+  WorkerSecurityGroup:                # experiment instance: no inbound rules at all
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: semcache experiment instance - no inbound access
+      VpcId: !Ref Vpc
+      Tags: [{ Key: Name, Value: semcache-worker-sg }]
 
-  # ---------------------------------------------------------------- storage + logs
+  # ================================================================ storage + logs
   DataBucket:
     Type: AWS::S3::Bucket
-    DeletionPolicy: Delete
+    DeletionPolicy: Retain            # keep data and results if the stack is deleted; teardown.sh removes it on purpose
+    UpdateReplacePolicy: Retain
+    DependsOn: SummaryInvokePermission
     Properties:
       BucketName: !Sub semcache-${AWS::AccountId}-${AWS::Region}
+      VersioningConfiguration: { Status: Enabled }      # results and data can be recovered after an overwrite
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-old-versions
+            Status: Enabled
+            NoncurrentVersionExpiration: { NoncurrentDays: 30 }
       BucketEncryption:
         ServerSideEncryptionConfiguration:
           - ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 }
@@ -144,6 +233,15 @@ Resources:
         BlockPublicPolicy: true
         IgnorePublicAcls: true
         RestrictPublicBuckets: true
+      NotificationConfiguration:
+        LambdaConfigurations:
+          - Event: s3:ObjectCreated:*
+            Function: !GetAtt SummaryFunction.Arn
+            Filter:
+              S3Key:
+                Rules:
+                  - { Name: prefix, Value: results/offline_ }
+                  - { Name: suffix, Value: results.json }
       Tags: [{ Key: Project, Value: CS489-semantic-cache }]
   LogGroup:
     Type: AWS::Logs::LogGroup
@@ -151,45 +249,293 @@ Resources:
       LogGroupName: /semcache
       RetentionInDays: 7
 
-  # ---------------------------------------------------------------- compute
-  CacheServer:
+  # ================================================================ Lambda: summarise every experiment run
+  SummaryRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - { Effect: Allow, Principal: { Service: lambda.amazonaws.com }, Action: sts:AssumeRole }
+      Policies:
+        - PolicyName: semcache-summary-least-privilege
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [s3:GetObject]
+                Resource: !Sub arn:aws:s3:::semcache-${AWS::AccountId}-${AWS::Region}/results/*
+              - Effect: Allow
+                Action: [s3:PutObject]
+                Resource: !Sub arn:aws:s3:::semcache-${AWS::AccountId}-${AWS::Region}/results/*/summary.md
+              - Effect: Allow
+                Action: [cloudwatch:PutMetricData]
+                Resource: "*"
+                Condition: { StringEquals: { "cloudwatch:namespace": SemanticCache/Experiments } }
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/semcache-summary:*
+  SummaryLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/lambda/semcache-summary
+      RetentionInDays: 7
+  SummaryFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: SummaryLogGroup
+    Properties:
+      FunctionName: semcache-summary
+      Description: On every new results.json, write summary.md next to it and publish the headline metrics
+      Runtime: python3.12
+      Handler: index.handler
+      Timeout: 30
+      MemorySize: 128
+      Role: !GetAtt SummaryRole.Arn
+      Code:
+        ZipFile: |
+          import json, urllib.parse
+          import boto3
+
+          s3 = boto3.client("s3")
+          cw = boto3.client("cloudwatch")
+          LABELS = {"baseline_fixed": "Baseline 1 (fixed 0.80)", "baseline_tuned": "Baseline 2 (tuned)",
+                    "category_aware": "Category-aware", "proposed_finetuned": "Proposed (fine-tuned)",
+                    "proposed_finetuned_category_aware": "Fine-tuned + category"}
+
+          def handler(event, context):
+              for rec in event.get("Records", []):
+                  bucket = rec["s3"]["bucket"]["name"]
+                  key = urllib.parse.unquote_plus(rec["s3"]["object"]["key"])
+                  r = json.loads(s3.get_object(Bucket=bucket, Key=key)["Body"].read())
+                  run, res = r.get("run_id", "?"), r["results"]
+                  lines = [f"# Experiment {run}", "",
+                           f"Instance: {r.get('environment', {}).get('instance_type', '?')} - "
+                           f"total {r.get('total_seconds', 0) / 60:.1f} min - proposed: {r.get('proposed')}", "",
+                           "| Approach | Precision | Recall | F0.5 | False-hit rate | LLM calls saved |",
+                           "|---|---|---|---|---|---|"]
+                  data = []
+                  for name, v in res.items():
+                      o, s = v["overall"], v["simulation"]
+                      lines.append(f"| {LABELS.get(name, name)} | {o['precision']:.3f} | {o['recall']:.3f} | "
+                                   f"{o['f0_5']:.3f} | {100 * s['false_hit_rate']:.1f}% | {s['llm_calls_saved_pct']:.1f}% |")
+                      dims = [{"Name": "Approach", "Value": name}]
+                      data += [{"MetricName": "F05", "Value": o["f0_5"], "Unit": "None", "Dimensions": dims},
+                               {"MetricName": "FalseHitRate", "Value": s["false_hit_rate"], "Unit": "None", "Dimensions": dims}]
+                  out = key.rsplit("/", 1)[0] + "/summary.md"
+                  s3.put_object(Bucket=bucket, Key=out, Body="\n".join(lines).encode(), ContentType="text/markdown")
+                  for i in range(0, len(data), 20):
+                      cw.put_metric_data(Namespace="SemanticCache/Experiments", MetricData=data[i:i + 20])
+                  print(json.dumps({"run": run, "summary": out, "approaches": len(res)}))
+              return {"ok": True}
+  SummaryInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref SummaryFunction
+      Action: lambda:InvokeFunction
+      Principal: s3.amazonaws.com
+      SourceAccount: !Ref AWS::AccountId
+      SourceArn: !Sub arn:aws:s3:::semcache-${AWS::AccountId}-${AWS::Region}
+
+  # ================================================================ load balancer
+  LoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    DependsOn: GatewayAttachment
+    Properties:
+      Name: semcache-alb
+      Type: application
+      Scheme: internet-facing
+      Subnets: [!Ref PublicSubnet, !Ref PublicSubnetB]
+      SecurityGroups: [!Ref AlbSecurityGroup]
+      Tags: [{ Key: Project, Value: CS489-semantic-cache }]
+  TargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: semcache-tg
+      VpcId: !Ref Vpc
+      Protocol: HTTP
+      Port: 8000
+      TargetType: instance
+      HealthCheckPath: /health
+      HealthCheckIntervalSeconds: 20
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      TargetGroupAttributes:
+        - { Key: stickiness.enabled, Value: "true" }          # a browser keeps hitting the instance that holds its cache
+        - { Key: stickiness.type, Value: lb_cookie }
+        - { Key: stickiness.lb_cookie.duration_seconds, Value: "3600" }
+        - { Key: deregistration_delay.timeout_seconds, Value: "30" }
+  Listener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Protocol: HTTP
+      Port: 80
+      DefaultActions: [{ Type: forward, TargetGroupArn: !Ref TargetGroup }]
+
+  # ================================================================ compute: Auto Scaling web tier
+  WebLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateName: semcache-web
+      LaunchTemplateData:
+        ImageId: !Ref LatestAmiId
+        InstanceType: !Ref ServeInstanceType
+        IamInstanceProfile: { Arn: !GetAtt InstanceProfile.Arn }
+        SecurityGroupIds: [!Ref AppSecurityGroup]
+        Monitoring: { Enabled: true }                       # 1-minute EC2 metrics for faster scaling
+        MetadataOptions: { HttpTokens: required, HttpEndpoint: enabled }
+        BlockDeviceMappings:
+          - DeviceName: /dev/xvda
+            Ebs: { VolumeSize: 30, VolumeType: gp3, Encrypted: true, DeleteOnTermination: true }
+        TagSpecifications:
+          - ResourceType: instance
+            Tags:
+              - { Key: Name, Value: semcache-web }
+              - { Key: Project, Value: CS489-semantic-cache }
+          - ResourceType: volume
+            Tags: [{ Key: Project, Value: CS489-semantic-cache }]
+        UserData:
+          Fn::Base64: !Sub |
+            #!/bin/bash
+            exec > >(tee -a /var/log/semcache-bootstrap.log) 2>&1
+            dnf install -y git tar
+            mkdir -p /opt/semcache
+            if [[ "${CodeUri}" == s3://* ]]; then
+              aws s3 cp "${CodeUri}" /tmp/code.tar.gz --region ${AWS::Region}
+              tar -xzf /tmp/code.tar.gz -C /opt/semcache
+            else
+              git clone "${CodeUri}" /opt/semcache
+            fi
+            bash /opt/semcache/infra/bootstrap.sh ${DataBucket} ${AWS::Region} false s3://semcache-code-${AWS::AccountId}-${AWS::Region}/secrets/gemini_api_key serve
+  WebAutoScalingGroup:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    DependsOn: [PrivateDefaultRoute, PrivateSubnetARouteAssoc, PrivateSubnetBRouteAssoc, LogGroup]
+    Properties:
+      AutoScalingGroupName: semcache-web-asg
+      VPCZoneIdentifier: [!Ref PrivateSubnetA, !Ref PrivateSubnetB]
+      LaunchTemplate:
+        LaunchTemplateId: !Ref WebLaunchTemplate
+        Version: !GetAtt WebLaunchTemplate.LatestVersionNumber
+      MinSize: !Ref MinSize
+      MaxSize: !Ref MaxSize
+      DesiredCapacity: !Ref DesiredCapacity
+      TargetGroupARNs: [!Ref TargetGroup]
+      HealthCheckType: ELB
+      HealthCheckGracePeriod: 1200                         # first boot installs PyTorch (about 8-10 minutes)
+      DefaultInstanceWarmup: 600
+      MetricsCollection: [{ Granularity: 1Minute }]
+      Tags:
+        - { Key: Project, Value: CS489-semantic-cache, PropagateAtLaunch: true }
+  CpuScalingPolicy:
+    Type: AWS::AutoScaling::ScalingPolicy
+    Properties:
+      AutoScalingGroupName: !Ref WebAutoScalingGroup
+      PolicyType: TargetTrackingScaling
+      TargetTrackingConfiguration:
+        PredefinedMetricSpecification: { PredefinedMetricType: ASGAverageCPUUtilization }
+        TargetValue: !Ref CpuTarget
+
+  # ================================================================ compute: experiment worker (optional)
+  Worker:
     Type: AWS::EC2::Instance
-    DependsOn: [DefaultRoute, LogGroup]
+    Condition: StartWorker
+    DependsOn: [PrivateDefaultRoute, PrivateSubnetARouteAssoc, LogGroup]
     Properties:
       ImageId: !Ref LatestAmiId
-      InstanceType: !Ref InstanceType
-      KeyName: !If [HasKey, !Ref KeyName, !Ref AWS::NoValue]
+      InstanceType: !Ref WorkerInstanceType
       IamInstanceProfile: !Ref InstanceProfile
-      SubnetId: !Ref PublicSubnet
-      SecurityGroupIds: [!Ref ApiSecurityGroup]
+      SubnetId: !Ref PrivateSubnetA
+      SecurityGroupIds: [!Ref WorkerSecurityGroup]
+      InstanceInitiatedShutdownBehavior: stop              # the instance stops itself when the experiment ends
+      Monitoring: true
+      MetadataOptions: { HttpTokens: required, HttpEndpoint: enabled }
       BlockDeviceMappings:
         - DeviceName: /dev/xvda
-          Ebs: { VolumeSize: 30, VolumeType: gp3, DeleteOnTermination: true }
+          Ebs: { VolumeSize: 30, VolumeType: gp3, Encrypted: true, DeleteOnTermination: true }
       Tags:
-        - { Key: Name, Value: semcache-server }
+        - { Key: Name, Value: semcache-worker }
         - { Key: Project, Value: CS489-semantic-cache }
       UserData:
         Fn::Base64: !Sub |
           #!/bin/bash
           exec > >(tee -a /var/log/semcache-bootstrap.log) 2>&1
           dnf install -y git tar
+          mkdir -p /opt/semcache
           if [[ "${CodeUri}" == s3://* ]]; then
-            mkdir -p /opt/semcache
             aws s3 cp "${CodeUri}" /tmp/code.tar.gz --region ${AWS::Region}
             tar -xzf /tmp/code.tar.gz -C /opt/semcache
           else
             git clone "${CodeUri}" /opt/semcache
           fi
-          bash /opt/semcache/infra/bootstrap.sh ${DataBucket} ${AWS::Region} ${RunOffline} s3://semcache-code-${AWS::AccountId}-${AWS::Region}/secrets/gemini_api_key
+          bash /opt/semcache/infra/bootstrap.sh ${DataBucket} ${AWS::Region} true s3://semcache-code-${AWS::AccountId}-${AWS::Region}/secrets/gemini_api_key worker
+
+  # ================================================================ monitoring
+  UnhealthyHostsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: semcache-unhealthy-targets
+      AlarmDescription: A web instance behind the load balancer failed its health check
+      Namespace: AWS/ApplicationELB
+      MetricName: UnHealthyHostCount
+      Dimensions:
+        - { Name: TargetGroup, Value: !GetAtt TargetGroup.TargetGroupFullName }
+        - { Name: LoadBalancer, Value: !GetAtt LoadBalancer.LoadBalancerFullName }
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 3
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+  SlowAnswersAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: semcache-slow-answers
+      AlarmDescription: Average answer time of the proposed cache above 8 s for 5 minutes (LLM slow or rate-limited)
+      Namespace: SemanticCache
+      MetricName: LatencyMs
+      Dimensions: [{ Name: Policy, Value: proposed_finetuned }]
+      Statistic: Average
+      Period: 60
+      EvaluationPeriods: 5
+      Threshold: 8000
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+  Dashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: semcache
+      DashboardBody: !Sub
+        - |
+          {"widgets":[
+           {"type":"metric","x":0,"y":0,"width":12,"height":6,"properties":{"title":"Load balancer requests and response time","region":"${AWS::Region}","view":"timeSeries","stat":"Sum","period":60,
+             "metrics":[["AWS/ApplicationELB","RequestCount","LoadBalancer","${LbName}"],[".","TargetResponseTime",".",".",{"stat":"Average","yAxis":"right"}]]}},
+           {"type":"metric","x":12,"y":0,"width":12,"height":6,"properties":{"title":"Auto Scaling: instances and CPU","region":"${AWS::Region}","view":"timeSeries","period":60,
+             "metrics":[["AWS/AutoScaling","GroupInServiceInstances","AutoScalingGroupName","semcache-web-asg",{"stat":"Maximum"}],["AWS/EC2","CPUUtilization","AutoScalingGroupName","semcache-web-asg",{"stat":"Average","yAxis":"right"}]]}},
+           {"type":"metric","x":0,"y":6,"width":12,"height":6,"properties":{"title":"Cache hits per minute (proposed vs baseline)","region":"${AWS::Region}","view":"timeSeries","stat":"Sum","period":60,
+             "metrics":[["SemanticCache","CacheHit","Policy","proposed_finetuned"],["...","baseline_tuned"]]}},
+           {"type":"metric","x":12,"y":6,"width":12,"height":6,"properties":{"title":"Answer and lookup latency (ms)","region":"${AWS::Region}","view":"timeSeries","stat":"Average","period":60,
+             "metrics":[["SemanticCache","LatencyMs","Policy","proposed_finetuned"],[".","LookupLatencyMs",".","."]]}},
+           {"type":"metric","x":0,"y":12,"width":12,"height":6,"properties":{"title":"Experiment F0.5 per approach (from the Lambda)","region":"${AWS::Region}","view":"bar","stat":"Maximum","period":86400,
+             "metrics":[["SemanticCache/Experiments","F05","Approach","baseline_fixed"],["...","baseline_tuned"],["...","category_aware"],["...","proposed_finetuned"],["...","proposed_finetuned_category_aware"]]}},
+           {"type":"log","x":12,"y":12,"width":12,"height":6,"properties":{"title":"Latest API log lines","region":"${AWS::Region}","view":"table",
+             "query":"SOURCE '/semcache' | fields @timestamp, @logStream, @message | filter @message like /ask policy/ | sort @timestamp desc | limit 20"}}
+          ]}
+        - { LbName: !GetAtt LoadBalancer.LoadBalancerFullName }
 
 Outputs:
-  PublicIp:
-    Value: !GetAtt CacheServer.PublicIp
   DemoUrl:
-    Value: !Sub http://${CacheServer.PublicIp}:8000/
+    Description: Demo page through the load balancer
+    Value: !Sub http://${LoadBalancer.DNSName}/
   ApiDocs:
-    Value: !Sub http://${CacheServer.PublicIp}:8000/docs
+    Value: !Sub http://${LoadBalancer.DNSName}/docs
+  LoadBalancerDns:
+    Value: !GetAtt LoadBalancer.DNSName
   Bucket:
     Value: !Ref DataBucket
-  InstanceId:
-    Value: !Ref CacheServer
+  AutoScalingGroup:
+    Value: !Ref WebAutoScalingGroup
+  Dashboard:
+    Value: !Sub https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards/dashboard/semcache
+  WorkerId:
+    Condition: StartWorker
+    Value: !Ref Worker
