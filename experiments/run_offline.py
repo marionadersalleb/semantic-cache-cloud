@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import platform
+import shutil
 import sys
 import time
 from datetime import datetime, timezone
@@ -27,7 +28,7 @@ from semcache.cache import cosine_rows  # noqa: E402
 from semcache.categorizer import CentroidCategorizer  # noqa: E402
 from semcache.cloud import Metrics, s3_upload_dir, setup_logging  # noqa: E402
 from semcache.config import load_config, paths, set_seed  # noqa: E402
-from semcache.metrics import lookup_scaling, pair_metrics, simulate_cache  # noqa: E402
+from semcache.metrics import auc, bootstrap_ci, lookup_scaling, pair_metrics, simulate_cache  # noqa: E402
 from semcache.thresholds import build_policies, grid, save_policies, sweep  # noqa: E402
 
 log = logging.getLogger("semcache.offline")
@@ -97,16 +98,23 @@ def run(cfg: dict, embedder, splits: dict[str, pd.DataFrame], model_tag: str = "
                              price_in=cfg["llm"]["price_input_per_1m"], price_out=cfg["llm"]["price_output_per_1m"])
         results[name] = {"policy": pol.to_dict(), "overall": overall, "per_category": per_cat, "simulation": sim}
 
-    sim_stats = {}
+    sim_stats, auc_by_cat = {}, {"overall": auc(sims["test"], y["test"])}
     for c in categories:
         m = te.category.to_numpy() == c
         s, lab = sims["test"][m], y["test"][m]
         dup, non = float(s[lab == 1].mean()), float(s[lab == 0].mean())
         sim_stats[c] = {"duplicate_mean": dup, "non_duplicate_mean": non, "gap": dup - non}
+        auc_by_cat[c] = auc(s, lab)
+    log.info("[%s] test ROC-AUC: %s", model_tag, {k: round(v, 4) for k, v in auc_by_cat.items()})
+
+    preds = {name: sims["test"] >= pol.thresholds_for(test_pred) for name, pol in policies.items()}
 
     report = {
         "model": model_tag,
+        "auc": auc_by_cat,
         "similarity_by_category": sim_stats,
+        "_preds": preds,          # removed before saving; used for paired bootstrap across models
+        "_labels": y["test"],
         "embedding_timing": timing,
         "categorizer": {"test_accuracy": cat_acc, "confusion": confusion},
         "tuning": tuning,
@@ -141,6 +149,19 @@ def table_iii(report: dict) -> pd.DataFrame:
                      "f0_5": o["f0_5"], "hit_rate": s["hit_rate"], "false_hit_rate": s["false_hit_rate"],
                      "llm_calls_saved_pct": s["llm_calls_saved_pct"],
                      "est_cost_usd_per_1k_queries": s["est_cost_usd_per_1k_queries"]})
+        ci = r.get("ci95", {}).get("f0_5")
+        if ci:
+            rows[-1]["f0_5_ci95"] = f"[{ci['low']:.3f}, {ci['high']:.3f}]"
+    return pd.DataFrame(rows).round(4)
+
+
+def seed_table(report: dict) -> pd.DataFrame:
+    rows = []
+    for name, d in report.get("seed_summary", {}).items():
+        if name == "auc_overall":
+            continue
+        rows.append({"approach": name, **{f"{m}_mean": v["mean"] for m, v in d.items()},
+                     **{f"{m}_std": v["std"] for m, v in d.items()}, "n_seeds": len(d["f0_5"]["values"])})
     return pd.DataFrame(rows).round(4)
 
 
@@ -223,33 +244,61 @@ def main(argv=None) -> dict:
     models = {"base": {k: v for k, v in base_report.items() if k != "results"}}
     cats_by_model = {"base": cat}
 
-    # ---- (b) proposed: fine-tuned model (domain-adapted embeddings)
-    ft_report_meta = None
+    # ---- (b) proposed: fine-tuned model (domain-adapted embeddings), repeated over several training seeds
+    seed_runs = []
+    labels = base_report["_labels"]
+    preds = dict(base_report["_preds"])
     if cfg.get("finetune", {}).get("enabled") and (not args.test or args.finetune_smoke):
-        try:
-            from semcache.embedder import Embedder
-            from semcache.finetune import finetune, leakage_free_train
+        from semcache.embedder import Embedder
+        from semcache.finetune import finetune, leakage_free_train
 
-            train_ft, removed = leakage_free_train(splits["train"], splits["val"], splits["test"])
-            ft_dir = p["artifacts"] / "model_finetuned"
-            ft_info = finetune(cfg, train_ft, ft_dir, max_pairs=200 if args.finetune_smoke else None)
-            ft_info["pairs_removed_for_leakage"] = removed
-            ft_embedder = Embedder(str(ft_dir))
-            ft_embedder.name = f"{cfg['embedding_model']} (fine-tuned)"
-            ft_report, ft_policies, ft_cat = run(cfg, ft_embedder, splits, "finetuned", FT_NAMES)
-            results.update(ft_report["results"])
-            policies.update(ft_policies)
-            cats_by_model["finetuned"] = ft_cat
-            ft_report_meta = {k: v for k, v in ft_report.items() if k != "results"} | {"training": ft_info}
-            models["finetuned"] = ft_report_meta
-        except Exception:  # keep the baseline results even if fine-tuning fails
-            log.exception("fine-tuning failed; continuing with the pre-trained model only")
+        train_ft, removed = leakage_free_train(splits["train"], splits["val"], splits["test"])
+        seeds = cfg["finetune"].get("seeds", [cfg["seed"]])
+        if args.finetune_smoke:
+            seeds = seeds[:1]
+        for i, seed in enumerate(seeds):
+            try:
+                ft_dir = p["artifacts"] / ("model_finetuned" if i == 0 else f"tmp_model_seed{seed}")
+                info = finetune(cfg, train_ft, ft_dir, seed=seed, max_pairs=200 if args.finetune_smoke else None)
+                info["pairs_removed_for_leakage"] = removed
+                ft_embedder = Embedder(str(ft_dir))
+                ft_embedder.name = f"{cfg['embedding_model']} (fine-tuned, seed {seed})"
+                ft_report, ft_policies, ft_cat = run(cfg, ft_embedder, splits, "finetuned", FT_NAMES)
+                seed_runs.append({"seed": seed, "training": info, "auc": ft_report["auc"],
+                                  "overall": {n: r["overall"] for n, r in ft_report["results"].items()},
+                                  "simulation": {n: r["simulation"] for n, r in ft_report["results"].items()}})
+                if i == 0:   # the first seed is the deployed model and the detailed results
+                    results.update(ft_report["results"])
+                    policies.update(ft_policies)
+                    preds.update(ft_report["_preds"])
+                    cats_by_model["finetuned"] = ft_cat
+                    models["finetuned"] = {k: v for k, v in ft_report.items() if k != "results"} | {"training": info}
+                else:
+                    shutil.rmtree(ft_dir, ignore_errors=True)
+            except Exception:  # keep everything computed so far
+                log.exception("fine-tuning seed %s failed; continuing", seed)
 
     proposed = "proposed_finetuned" if "proposed_finetuned" in results else "category_aware"
+
+    # ---- statistics: bootstrap CIs (test pairs) and mean +/- std over training seeds
+    for name, pr in preds.items():
+        ref = preds["baseline_tuned"] if name != "baseline_tuned" else None
+        results[name]["ci95"] = bootstrap_ci(pr, labels, seed=cfg["seed"], ref_pred=ref)
+    seed_summary = {}
+    if seed_runs:
+        for name in seed_runs[0]["overall"]:
+            vals = {m: [s["overall"][name][m] for s in seed_runs] for m in ("precision", "recall", "f1", "f0_5")}
+            seed_summary[name] = {m: {"mean": float(np.mean(v)), "std": float(np.std(v, ddof=1)) if len(v) > 1 else 0.0,
+                                      "values": v} for m, v in vals.items()}
+        seed_summary["auc_overall"] = [s["auc"]["overall"] for s in seed_runs]
+    for m in models.values():
+        m.pop("_preds", None)
+        m.pop("_labels", None)
+
     report = {
         "run_id": run_id, "seed": cfg["seed"], "embedding_model": embedder.name, "data": data_summary,
         "results": results, "proposed": proposed, "improvement_pct_vs": improvements(results, proposed),
-        "models": models,
+        "models": models, "seed_runs": seed_runs, "seed_summary": seed_summary,
         "lookup_scaling": lookup_scaling(embedder.dim, sizes=(1_000, 5_000) if args.test else (1_000, 10_000, 50_000, 100_000),
                                          seed=cfg["seed"]),
         "environment": environment(), "total_seconds": round(time.perf_counter() - started, 1), "config": cfg,
@@ -259,6 +308,8 @@ def main(argv=None) -> dict:
     out.mkdir(parents=True, exist_ok=True)
     (out / "results.json").write_text(json.dumps(report, indent=2, default=float))
     table_iii(report).to_csv(out / "table_iii.csv", index=False)
+    if report["seed_summary"]:
+        seed_table(report).to_csv(out / "table_seeds.csv", index=False)
     save_policies(policies, p["artifacts"] / "thresholds.json")
     for tag, c in cats_by_model.items():
         c.save(p["artifacts"] / f"categorizer_{tag}.json")
@@ -273,7 +324,7 @@ def main(argv=None) -> dict:
     if "finetuned" in models:
         plots.threshold_sweep(models["finetuned"]["sweeps"], policies["proposed_finetuned_category_aware"].per_category,
                               policies["proposed_finetuned"].default, out / "fig_threshold_sweep_finetuned.png")
-        plots.similarity_shift(models, out / "fig_similarity_gap.png")
+        plots.auc_bars(models, out / "fig_auc.png")
     plots.scaling(report["lookup_scaling"], out / "fig_lookup_scaling.png")
 
     if not args.skip_upload and not args.test:
@@ -288,6 +339,11 @@ def main(argv=None) -> dict:
 
     log.info("offline run %s finished in %.1fs -> %s", run_id, report["total_seconds"], out)
     print(table_iii(report).to_string(index=False))
+    if report["seed_summary"]:
+        print(seed_table(report).to_string(index=False))
+    d = results.get(proposed, {}).get("ci95", {}).get("diff_vs_ref", {}).get("f0_5")
+    if d:
+        print(f"{proposed} - baseline_tuned, F0.5 difference: {d['mean']:+.4f}  95% CI [{d['low']:+.4f}, {d['high']:+.4f}]")
     return report
 
 

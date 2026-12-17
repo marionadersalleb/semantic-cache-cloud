@@ -5,7 +5,7 @@
 seed: 42
 
 aws:
-  region: us-east-1               # SEMCACHE_REGION (the sandbox only allows us-east-1)
+  region: us-east-1               # SEMCACHE_REGION
   bucket: ""                      # SEMCACHE_BUCKET (set automatically on EC2 by CloudFormation)
   log_group: /semcache            # SEMCACHE_LOG_GROUP
   metrics_namespace: SemanticCache
@@ -28,6 +28,7 @@ thresholds:
 
 finetune:                         # proposed approach: domain-adapted embeddings
   enabled: true
+  seeds: [42, 43, 44]             # three independent training runs (a few minutes each on m7i-flex.large)
   epochs: 1
   batch_size: 16
   learning_rate: 2.0e-5

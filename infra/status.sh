@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Shows where the bootstrap is and whether the API answers. Run from the Lab IDE.
+# Shows where the bootstrap is and whether the API answers. Run from AWS CloudShell.
 set -uo pipefail
-REGION=us-east-1
+REGION="${SEMCACHE_REGION:-${AWS_REGION:-${AWS_DEFAULT_REGION:-us-east-1}}}"
 OUT=$(aws cloudformation describe-stacks --stack-name semcache --region $REGION --query "Stacks[0].Outputs" --output json)
 IP=$(echo "$OUT" | python3 -c "import json,sys;print({o['OutputKey']:o['OutputValue'] for o in json.load(sys.stdin)}['PublicIp'])")
 BUCKET=$(echo "$OUT" | python3 -c "import json,sys;print({o['OutputKey']:o['OutputValue'] for o in json.load(sys.stdin)}['Bucket'])")

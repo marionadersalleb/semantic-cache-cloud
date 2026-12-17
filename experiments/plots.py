@@ -1,6 +1,8 @@
 """Figures for the report (PNG, 200 dpi). Called by run_offline.py and run_e2e.py."""
 from __future__ import annotations
 
+import os
+
 from pathlib import Path
 
 import matplotlib
@@ -99,12 +101,32 @@ def similarity_shift(models: dict, out: Path) -> None:
     plt.close(fig)
 
 
+def auc_bars(models: dict, out: Path) -> None:
+    """Threshold-free ranking quality (ROC-AUC) per category, pre-trained vs fine-tuned."""
+    cats = [c for c in models["base"]["auc"] if c != "overall"] + ["overall"]
+    fig, ax = plt.subplots(figsize=(7.5, 3.6))
+    for j, (tag, color, label) in enumerate((("base", "#7f93ad", "Pre-trained"), ("finetuned", "#e0701f", "Fine-tuned"))):
+        vals = [models[tag]["auc"][c] for c in cats]
+        xs = [i + (j - 0.5) * 0.38 for i in range(len(cats))]
+        ax.bar(xs, vals, 0.38, color=color, label=label)
+        for x, v in zip(xs, vals):
+            ax.text(x, v + 0.004, f"{v:.3f}", ha="center", fontsize=7)
+    lo = min(min(models[t]["auc"][c] for c in cats) for t in ("base", "finetuned"))
+    ax.set_ylim(max(0.5, lo - 0.05), 1.0)
+    ax.set_xticks(range(len(cats)), [c.title() for c in cats])
+    _style(ax, "Ranking quality of the embedding (ROC-AUC, test set)", "ROC-AUC")
+    ax.legend(fontsize=8, frameon=False, loc="upper left")
+    fig.tight_layout()
+    fig.savefig(out, dpi=200)
+    plt.close(fig)
+
+
 def scaling(rows: list[dict], out: Path) -> None:
     fig, ax = plt.subplots(figsize=(6, 3.4))
     ax.plot([r["cache_entries"] for r in rows], [r["ms_per_lookup"] for r in rows], marker="o", color="#4a6fa5")
     ax.set_xscale("log")
     ax.set_xlabel("Cached questions (log scale)")
-    _style(ax, "FAISS lookup latency on EC2 t3.medium", "ms per lookup")
+    _style(ax, f"FAISS lookup latency on EC2 {os.environ.get('INSTANCE_TYPE', 'instance')}", "ms per lookup")
     fig.tight_layout()
     fig.savefig(out, dpi=200)
     plt.close(fig)
@@ -121,7 +143,11 @@ def e2e_latency(summary: dict, out: Path) -> None:
     ax.set_yscale("log")
     ax.set_xticks(list(xs), [LABELS.get(n, n) for n in names], fontsize=8)
     _style(ax, "End-to-end latency on AWS (log scale)", "Mean latency (ms)")
-    ax.legend(fontsize=8, frameon=False)
+    for x, m, h in zip(xs, miss, hit):
+        ax.text(x - 0.2, m * 1.08, f"{m:.0f}", ha="center", fontsize=7)
+        ax.text(x + 0.2, h * 1.08, f"{h:.0f}", ha="center", fontsize=7)
+    ax.set_ylim(top=max(miss) * 4)
+    ax.legend(fontsize=8, frameon=False, loc="upper center", ncol=2)
     fig.tight_layout()
     fig.savefig(out, dpi=200)
     plt.close(fig)

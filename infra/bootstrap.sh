@@ -1,14 +1,14 @@
 #!/bin/bash
 # Runs once on the EC2 instance (called from the CloudFormation UserData).
-# usage: bootstrap.sh <bucket> <region> <run_offline:true|false>
+# usage: bootstrap.sh <bucket> <region> <run_offline:true|false> [s3 uri of the Gemini key]
 set -euxo pipefail
-BUCKET="$1"; REGION="$2"; RUN_OFFLINE="${3:-true}"
+BUCKET="$1"; REGION="$2"; RUN_OFFLINE="${3:-true}"; KEY_URI="${4:-}"
 APP=/opt/semcache
 LOG=/var/log/semcache-bootstrap.log
 upload_log() { aws s3 cp "$LOG" "s3://$BUCKET/logs/bootstrap.log" --region "$REGION" || true; }
 trap upload_log EXIT
 
-# 1. swap (t3.medium has 4 GB RAM; installing torch and loading QQP can spike memory)
+# 1. swap (safety margin: installing torch and loading QQP can spike memory)
 if [ ! -f /swapfile ]; then
   fallocate -l 4G /swapfile && chmod 600 /swapfile && mkswap /swapfile && swapon /swapfile
 fi
@@ -33,6 +33,7 @@ INSTANCE_ID=$IID
 INSTANCE_TYPE=$ITYPE
 HF_HOME=$APP/.hf
 TOKENIZERS_PARALLELISM=false
+SEMCACHE_KEY_S3_URI=$KEY_URI
 EOF
 chown -R ec2-user:ec2-user $APP
 echo 'set -a; source /etc/semcache.env; set +a; cd /opt/semcache; source .venv/bin/activate' >> /home/ec2-user/.bashrc

@@ -28,8 +28,9 @@ from semcache.config import load_config, paths  # noqa: E402
 
 def pick_queries(test: pd.DataFrame, n_pairs: int, n_unrelated: int, seed: int) -> pd.DataFrame:
     per_cat = max(1, n_pairs // test.category.nunique())
-    dup = test[test.label == 1].groupby("category", group_keys=False).apply(
-        lambda d: d.sample(min(per_cat, len(d)), random_state=seed))
+    dups = test[test.label == 1]
+    per_cat = min(per_cat, int(dups.groupby("category").size().min()))
+    dup = dups.groupby("category").sample(n=per_cat, random_state=seed)
     rest = test[~test.pair_id.isin(dup.pair_id)]
     unrelated = rest.sample(min(n_unrelated, len(rest)), random_state=seed)
     rows = [("original", r.pair_id, r.category, r.q1) for r in dup.itertuples()]

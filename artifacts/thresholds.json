@@ -1,0 +1,20 @@
+{
+  "baseline_fixed": {
+    "name": "baseline_fixed",
+    "default": 0.8,
+    "per_category": {},
+    "model": "base"
+  },
+  "baseline_tuned": {
+    "name": "baseline_tuned",
+    "default": 0.79,
+    "per_category": {},
+    "model": "base"
+  },
+  "category_aware": {
+    "name": "category_aware",
+    "default": 0.79,
+    "per_category": {},
+    "model": "base"
+  }
+}

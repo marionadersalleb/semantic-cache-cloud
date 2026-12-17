@@ -1,21 +1,22 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Description: >
   CS489 Phase 2 - Category-aware semantic cache for LLM applications.
-  Builds the whole environment in one step (the AWS Academy sandbox is wiped after every session):
-  VPC + public subnet, security group, S3 bucket, CloudWatch log group and one EC2 instance
-  that installs the project, runs the offline experiment and starts the API.
+  Builds the whole environment in one step on a personal AWS account (Free plan, any allowed region):
+  VPC + public subnet, security group, S3 bucket, CloudWatch log group, an IAM role for the
+  instance and one EC2 instance that installs the project, runs the offline experiment and starts the API.
 
 Parameters:
-  RepoUrl:
+  CodeUri:
     Type: String
-    Description: Public GitHub URL of this repository (https://github.com/<user>/semantic-cache-cloud.git)
+    Description: s3://bucket/key of the project tarball uploaded by deploy.sh (or a public git URL ending in .git)
   InstanceType:
     Type: String
-    Default: t3.medium
-    AllowedValues: [t3.small, t3.medium]   # largest types allowed in the sandbox
+    Default: m7i-flex.large                 # 2 vCPU / 8 GB, Free-plan eligible (deploy.sh falls back if unavailable)
+    AllowedValues: [t3.small, c7i-flex.large, m7i-flex.large]
   KeyName:
-    Type: AWS::EC2::KeyPair::KeyName
-    Default: vockey
+    Type: String
+    Default: ""
+    Description: Optional EC2 key pair. Leave empty and connect with EC2 Instance Connect or Session Manager.
   AllowedCidr:
     Type: String
     Default: 0.0.0.0/0
@@ -26,10 +27,57 @@ Parameters:
     AllowedValues: ["true", "false"]
     Description: Run the offline experiment automatically during bootstrap
   LatestAmiId:
-    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
-    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+    Type: AWS::EC2::Image::Id
+    Description: Amazon Linux 2023 x86_64 AMI for this region (looked up by deploy.sh)
+
+Conditions:
+  HasKey: !Not [!Equals [!Ref KeyName, ""]]
 
 Resources:
+  # ---------------------------------------------------------------- identity (least-privilege role for the instance)
+  InstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - { Effect: Allow, Principal: { Service: ec2.amazonaws.com }, Action: sts:AssumeRole }
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies:
+        - PolicyName: semcache-least-privilege
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [s3:ListBucket]
+                Resource:
+                  - !Sub arn:aws:s3:::semcache-${AWS::AccountId}-${AWS::Region}
+                  - !Sub arn:aws:s3:::semcache-code-${AWS::AccountId}-${AWS::Region}
+              - Effect: Allow
+                Action: [s3:GetObject, s3:PutObject, s3:DeleteObject]
+                Resource: !Sub arn:aws:s3:::semcache-${AWS::AccountId}-${AWS::Region}/*
+              - Effect: Allow
+                Action: [s3:GetObject]
+                Resource: !Sub arn:aws:s3:::semcache-code-${AWS::AccountId}-${AWS::Region}/*
+              - Effect: Allow
+                Action: [ssm:GetParameter]
+                Resource: !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/semcache/*
+              - Effect: Allow
+                Action: [kms:Decrypt]
+                Resource: "*"
+                Condition: { StringEquals: { "kms:ViaService": !Sub "ssm.${AWS::Region}.amazonaws.com" } }
+              - Effect: Allow
+                Action: [cloudwatch:PutMetricData]
+                Resource: "*"
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents, logs:DescribeLogStreams, logs:CreateLogGroup]
+                Resource: !Sub arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/semcache*
+  InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref InstanceRole]
+
   # ---------------------------------------------------------------- network
   Vpc:
     Type: AWS::EC2::VPC
@@ -110,13 +158,13 @@ Resources:
     Properties:
       ImageId: !Ref LatestAmiId
       InstanceType: !Ref InstanceType
-      KeyName: !Ref KeyName
-      IamInstanceProfile: LabInstanceProfile      # pre-created by the sandbox (LabRole)
+      KeyName: !If [HasKey, !Ref KeyName, !Ref AWS::NoValue]
+      IamInstanceProfile: !Ref InstanceProfile
       SubnetId: !Ref PublicSubnet
       SecurityGroupIds: [!Ref ApiSecurityGroup]
       BlockDeviceMappings:
         - DeviceName: /dev/xvda
-          Ebs: { VolumeSize: 30, VolumeType: gp2, DeleteOnTermination: true }
+          Ebs: { VolumeSize: 30, VolumeType: gp3, DeleteOnTermination: true }
       Tags:
         - { Key: Name, Value: semcache-server }
         - { Key: Project, Value: CS489-semantic-cache }
@@ -124,9 +172,15 @@ Resources:
         Fn::Base64: !Sub |
           #!/bin/bash
           exec > >(tee -a /var/log/semcache-bootstrap.log) 2>&1
-          dnf install -y git
-          git clone ${RepoUrl} /opt/semcache
-          bash /opt/semcache/infra/bootstrap.sh ${DataBucket} ${AWS::Region} ${RunOffline}
+          dnf install -y git tar
+          if [[ "${CodeUri}" == s3://* ]]; then
+            mkdir -p /opt/semcache
+            aws s3 cp "${CodeUri}" /tmp/code.tar.gz --region ${AWS::Region}
+            tar -xzf /tmp/code.tar.gz -C /opt/semcache
+          else
+            git clone "${CodeUri}" /opt/semcache
+          fi
+          bash /opt/semcache/infra/bootstrap.sh ${DataBucket} ${AWS::Region} ${RunOffline} s3://semcache-code-${AWS::AccountId}-${AWS::Region}/secrets/gemini_api_key
 
 Outputs:
   PublicIp:
